@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -580,6 +581,17 @@ bool IsAttestKeyRequest(const std::vector<KeyParameter>& params) {
         p.value.get<KeyParameterValue::keyPurpose>() == KeyPurpose::ATTEST_KEY) {
       return true;
     }
+  }
+  return false;
+}
+
+// True if the request asks for attestation, i.e. carries an ATTESTATION_CHALLENGE. That tag decides
+// what the real HAL owes us: an attestation certificate with it, and without it a single certificate
+// that carries no attestation extension at all, which is what KeyCreationResult requires. There is
+// nothing to re-root in the latter, so patch mode keeps that key rather than falling to generation.
+bool HasAttestationChallenge(const std::vector<KeyParameter>& params) {
+  for (const auto& p : params) {
+    if (p.tag == Tag::ATTESTATION_CHALLENGE) return true;
   }
   return false;
 }
@@ -1451,17 +1463,30 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
       }
     }
     const unsigned long long real_ms = real_el.Ms();
-    if (real.certificateChain.empty()) {
-      // A symmetric key (AES/HMAC/3DES) never has a certificate, so an empty chain is the real HAL
-      // saying there is nothing to attest — not a failure. Keep the hardware key exactly as it came
-      // back: minting our own would move the app's key material into the software TA for no gain in
-      // attestation, and an auth-bound key would then be checked against a TA that holds no device
-      // HMAC key ("no device HMAC key; accepting auth_token on presence"), which is how fingerprint-
-      // bound keys start failing with KEY_USER_NOT_AUTHENTICATED.
+    if (real.certificateChain.empty() || !HasAttestationChallenge(keyParams)) {
+      // Nothing to attest — not a failure, and KeyCreationResult spells out both shapes. A symmetric
+      // key (AES/HMAC/3DES) never has a certificate, so an empty chain is the real HAL saying it. A key
+      // requested without an ATTESTATION_CHALLENGE comes back as a single certificate with no
+      // attestation extension — self-signed when the key can sign, empty-signatured when it cannot —
+      // which says the same. Keep the hardware key exactly as it came back: minting
+      // our own would move the app's key material into the software TA for no gain in attestation, and
+      // an auth-bound key would then be checked against a TA that holds no device HMAC key ("no device
+      // HMAC key; accepting auth_token on presence"), which is how fingerprint-bound keys start failing
+      // with KEY_USER_NOT_AUTHENTICATED. Both are read before the move, not after it.
+      //
+      // certs= is here to keep this path honest. Taking the request's word for it means we no longer
+      // look inside the leaf, so a HAL that attested without being asked would have its real,
+      // unpatched chain handed to the app with nothing said. That cannot happen within the contract
+      // and has never been seen — every such request in the logs behind this change returned exactly
+      // one certificate — so it earns a logged number rather than a branch: any count but 1 here is a
+      // HAL breaking its side, and worth finding in a report instead of shipping for a release.
+      const char* nothing = real.certificateChain.empty() ? "real HAL returned no certificates"
+                                                          : "no attestation challenge in the request";
+      const size_t n_certs = real.certificateChain.size();
       *out = std::move(real);
-      LOGI("PatchAttest: real HAL returned no certificates (nothing to attest); keeping the real key "
-           "key=%s blob_len=%zu real=%llums",
-           BlobTag(out->keyBlob).c_str(), out->keyBlob.size(), real_ms);
+      LOGI("PatchAttest: %s (nothing to attest); keeping the real key key=%s blob_len=%zu certs=%zu "
+           "real=%llums",
+           nothing, BlobTag(out->keyBlob).c_str(), out->keyBlob.size(), n_certs, real_ms);
       return ndk::ScopedAStatus::ok();
     }
     LOGD("PatchAttest: real HAL returned %zu cert(s) in %llums; re-signing only the leaf under the "
@@ -1668,6 +1693,60 @@ extern "C" bool teesim_is_target_uid(int32_t uid) {
     }
   }
   return false;
+}
+
+// --- RKP-only delete-intent tracking -------------------------------------------------------------
+// g_rkp_deleted: the property names the user deleted, pushed with each config (full replace). The
+// hook consults it to tell a genuine rkp_only=true from one a vendor .prop reasserted after a delete.
+// g_rkp_reassert: names the hook saw reasserted since the last drain; the daemon polls and re-deletes.
+// Both guarded by g_rkp_mu — reached from the app's binder thread (hook) and the control thread (push,
+// drain), never the keystore hot path otherwise.
+static std::mutex g_rkp_mu;
+static std::set<std::string> g_rkp_deleted;
+static std::set<std::string> g_rkp_reassert;
+
+extern "C" void teesim_cfg_set_rkp_deleted(const char* const* names, size_t n) {
+  std::lock_guard<std::mutex> lk(g_rkp_mu);
+  g_rkp_deleted.clear();
+  for (size_t i = 0; i < n; ++i)
+    if (names[i]) g_rkp_deleted.insert(names[i]);
+  // Drop pending notes for props not in the new deleted set, so a restored prop is not re-deleted.
+  for (auto it = g_rkp_reassert.begin(); it != g_rkp_reassert.end();)
+    it = g_rkp_deleted.count(*it) ? std::next(it) : g_rkp_reassert.erase(it);
+}
+
+// True if [name] is a property the user deleted — i.e. a live value for it is a reassertion we should
+// undo rather than honour. Called by the hook while it holds no other lock.
+extern "C" bool teesim_rkp_is_delete_intent(const char* name) {
+  if (!name) return false;
+  std::lock_guard<std::mutex> lk(g_rkp_mu);
+  return g_rkp_deleted.count(name) != 0;
+}
+
+// Note that [name] was seen live despite a delete intent, so the daemon re-deletes it on its next
+// poll. Idempotent within a drain window; the hook re-notes on every provisioning until it is gone.
+extern "C" void teesim_rkp_note_reassert(const char* name) {
+  if (!name) return;
+  std::lock_guard<std::mutex> lk(g_rkp_mu);
+  if (g_rkp_deleted.count(name)) g_rkp_reassert.insert(name);
+}
+
+extern "C" char* teesim_rkp_reassert_json_alloc(void) {
+  std::string out = "[";
+  {
+    std::lock_guard<std::mutex> lk(g_rkp_mu);
+    bool first = true;
+    for (const auto& n : g_rkp_reassert) {
+      if (!first) out += ",";
+      first = false;
+      out += '"';
+      out += n;  // fixed property names, never user text — no JSON escaping needed
+      out += '"';
+    }
+    g_rkp_reassert.clear();
+  }
+  out += "]";
+  return strdup(out.c_str());
 }
 
 extern "C" bool teesim_cfg_resign(const char* profile_id, const uint8_t* leaf, size_t leaf_len,
